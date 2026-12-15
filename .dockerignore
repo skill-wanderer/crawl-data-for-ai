@@ -1,0 +1,24 @@
+# The image needs requirements.txt, src/ and public/ only. Keep secrets and bulky folders out of the build context.
+.git/
+.github/
+.venv/
+venv/
+node_modules/
+dev-op/
+devops/
+.env
+.env.*
+k8s/
+docs/
+tests/
+qdrant_storage/
+**/__pycache__/
+**/*.py[cod]
+*.log
+Dockerfile
+.dockerignore
+docker-compose.yml
+README.md
+LICENSE
+AGENTS.md
+CLAUDE.md

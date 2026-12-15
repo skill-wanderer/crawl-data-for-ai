@@ -1,0 +1,2 @@
+# The local environment manifest holds the Gemini key, the Keycloak client secret and the session secret.
+/environment.local.yaml

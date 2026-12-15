@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        run: pipx install uv==0.13.7
+
+      # The tests stand in for Playwright, Qdrant, Gemini and Keycloak: no browser or services needed.
+      - name: Install dependencies
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install -r requirements.txt
+
+      - name: Run tests
+        run: .venv/bin/python -m unittest discover -s tests -t .

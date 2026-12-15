@@ -33,6 +33,35 @@
             font-size: 0.95rem;
         }
 
+        /* Header: title on the left, who is signed in on the right */
+        .topbar {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            gap: 1rem;
+            margin-bottom: 2rem;
+        }
+
+        .topbar .subtitle {
+            margin-bottom: 0;
+        }
+
+        .account {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            white-space: nowrap;
+        }
+
+        .account-name {
+            color: #94a3b8;
+            font-size: 0.85rem;
+        }
+
+        @media (max-width: 640px) {
+            .topbar { flex-direction: column; }
+        }
+
         /* Card */
         .card {
             background: #1e293b;
@@ -246,8 +275,22 @@
 </head>
 <body>
     <div class="container">
-        <h1>🕷️ Web Crawler for AI</h1>
-        <p class="subtitle">Crawl websites and store content in Qdrant vector database for AI chatbot consumption.</p>
+        <header class="topbar">
+            <div>
+                <h1>🕷️ Web Crawler for AI</h1>
+                <p class="subtitle">Crawl websites and store content in Qdrant vector database for AI chatbot consumption.</p>
+            </div>
+            <div class="account">
+                {% if user.method == "local" %}
+                <span class="account-name">Sign-in is off (local development)</span>
+                {% else %}
+                <span class="account-name" title="{{ user.username or '' }}">{{ user.display_name }}</span>
+                <form method="post" action="/auth/logout">
+                    <button type="submit" class="btn-secondary">Sign out</button>
+                </form>
+                {% endif %}
+            </div>
+        </header>
 
         <!-- Stats -->
         <div class="stats-bar">
@@ -299,8 +342,13 @@
         }
 
         // --- Fetch helpers ---
-        async function apiGet(path) {
-            const res = await fetch(`${API}${path}`);
+        // A 401 means the sign-in ended (expired, or signed out elsewhere): sign in again and come back here.
+        async function api(path, options = {}) {
+            const res = await fetch(`${API}${path}`, { credentials: 'same-origin', ...options });
+            if (res.status === 401) {
+                window.location.assign('/auth/login?returnTo=' + encodeURIComponent(location.pathname + location.search));
+                throw new Error('Your sign-in ended. Signing you in again...');
+            }
             if (!res.ok) {
                 const err = await res.json().catch(() => ({}));
                 throw new Error(err.detail || `Request failed: ${res.status}`);
@@ -308,26 +356,20 @@
             return res.json();
         }
 
-        async function apiPost(path, body) {
-            const res = await fetch(`${API}${path}`, {
+        function apiGet(path) {
+            return api(path);
+        }
+
+        function apiPost(path, body) {
+            return api(path, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(body),
             });
-            if (!res.ok) {
-                const err = await res.json().catch(() => ({}));
-                throw new Error(err.detail || `Request failed: ${res.status}`);
-            }
-            return res.json();
         }
 
-        async function apiDelete(path) {
-            const res = await fetch(`${API}${path}`, { method: 'DELETE' });
-            if (!res.ok) {
-                const err = await res.json().catch(() => ({}));
-                throw new Error(err.detail || `Request failed: ${res.status}`);
-            }
-            return res.json();
+        function apiDelete(path) {
+            return api(path, { method: 'DELETE' });
         }
 
         // --- Load stats ---
@@ -390,11 +432,11 @@
                                 <td>${d.pages_crawled}</td>
                                 <td><span class="badge ${badgeClass(d.crawl_status)}">${escapeHtml(d.crawl_status)}</span></td>
                                 <td class="actions">
-                                    <button class="btn-secondary" onclick="recrawlDomain('${escapeHtml(d.domain)}')"
+                                    <button class="btn-secondary" data-action="recrawl" data-domain="${escapeHtml(d.domain)}"
                                         ${d.crawl_status === 'crawling' || d.crawl_status === 'embedding' ? 'disabled' : ''}>
                                         Add New Content
                                     </button>
-                                    <button class="btn-danger" onclick="deleteDomain('${escapeHtml(d.domain)}')"
+                                    <button class="btn-danger" data-action="delete" data-domain="${escapeHtml(d.domain)}"
                                         ${d.crawl_status === 'crawling' || d.crawl_status === 'embedding' ? 'disabled' : ''}>
                                         Delete
                                     </button>
@@ -406,11 +448,18 @@
             `;
         }
 
-        function escapeHtml(str) {
-            const div = document.createElement('div');
-            div.textContent = str;
-            return div.innerHTML;
+        function escapeHtml(value) {
+            const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+            return String(value).replace(/[&<>"']/g, (c) => entities[c]);
         }
+
+        document.getElementById('domainsList').addEventListener('click', (event) => {
+            const button = event.target.closest('button[data-action]');
+            if (!button || button.disabled) return;
+            const domain = button.dataset.domain;
+            if (button.dataset.action === 'recrawl') recrawlDomain(domain);
+            if (button.dataset.action === 'delete') deleteDomain(domain);
+        });
 
         // --- Crawl form ---
         document.getElementById('crawlForm').addEventListener('submit', async (e) => {
@@ -441,7 +490,7 @@
         function pollDomain(domain) {
             const interval = setInterval(async () => {
                 try {
-                    const status = await apiGet(`/api/status/${domain}`);
+                    const status = await apiGet(`/api/status/${encodeURIComponent(domain)}`);
                     await loadDomains();
                     await loadStats();
                     if (status.status === 'completed') {
@@ -473,7 +522,7 @@
         async function deleteDomain(domain) {
             if (!confirm(`Delete all data for "${domain}"? This cannot be undone.`)) return;
             try {
-                const result = await apiDelete(`/api/domain/${domain}`);
+                const result = await apiDelete(`/api/domain/${encodeURIComponent(domain)}`);
                 showToast(result.message, 'success');
                 await loadDomains();
                 await loadStats();

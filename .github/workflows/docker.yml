@@ -1,0 +1,148 @@
+name: Build and publish Docker image
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  test:
+    name: Test
+    uses: ./.github/workflows/ci.yml
+
+  docker:
+    name: Build, smoke test and publish image
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set image name
+        id: image
+        shell: bash
+        run: echo "name=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Generate image tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ${{ steps.image.outputs.name }}
+          flavor: latest=auto
+          tags: |
+            type=sha,format=long
+            type=semver,pattern={{version}}
+
+      - name: Build image for smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: crawl-data-for-ai:smoke
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=crawl-data-for-ai
+
+      # As in the cluster: the unprivileged user, a read-only file system with a writable /tmp, and sign-in on.
+      - name: Check startup, health, sign-in and Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker logs crawler-smoke || true
+            docker rm --force crawler-smoke qdrant-smoke >/dev/null 2>&1 || true
+            docker network rm smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker network create smoke
+          docker run --detach --name qdrant-smoke --network smoke qdrant/qdrant:v1.18.3
+          docker run --detach --name crawler-smoke --network smoke \
+            --publish 127.0.0.1:18080:8080 \
+            --read-only --tmpfs /tmp --shm-size 256m \
+            --env APP_URL=http://localhost:18080 \
+            --env KEYCLOAK_ISSUER=https://keycloak.example.com/realms/smoke \
+            --env KEYCLOAK_CLIENT_SECRET=smoke \
+            --env SESSION_SECRET=smoke-session-secret-of-at-least-32-characters \
+            --env GEMINI_API_KEY=smoke \
+            --env QDRANT_HOST=qdrant-smoke \
+            crawl-data-for-ai:smoke
+          for attempt in {1..30}; do
+            if curl --fail --silent --max-time 5 http://127.0.0.1:18080/health/ready >/dev/null; then
+              break
+            fi
+            if [ "$attempt" = 30 ]; then
+              echo '::error::The app did not become ready.'
+              exit 1
+            fi
+            sleep 2
+          done
+          test "$(curl --silent http://127.0.0.1:18080/health/live)" = Healthy
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:18080/api/domains)" = 401
+          test "$(curl --silent --output /dev/null --write-out '%{http_code}' http://127.0.0.1:18080/)" = 303
+          docker run --rm -i --read-only --tmpfs /tmp --shm-size 256m crawl-data-for-ai:smoke python - <<'EOF'
+          import asyncio
+          from playwright.async_api import async_playwright
+
+          async def main():
+              async with async_playwright() as playwright:
+                  browser = await playwright.chromium.launch(headless=True)
+                  page = await browser.new_page()
+                  await page.set_content("<title>ok</title><main>Chromium runs</main>")
+                  assert await page.title() == "ok"
+                  await browser.close()
+
+          asyncio.run(main())
+          print("Chromium runs")
+          EOF
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish verified image
+        id: publish
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-to: type=gha,mode=max,scope=crawl-data-for-ai
+
+      - name: Record published image
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+        shell: bash
+        run: |
+          {
+            echo '### Published Docker image'
+            echo
+            echo '```text'
+            echo "$IMAGE_TAGS"
+            echo "${IMAGE_NAME}@${IMAGE_DIGEST}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

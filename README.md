@@ -18,6 +18,9 @@ Web crawler that uses **Playwright** to scrape websites and stores the content i
                           └───────────────────┘     └──────────────────┘
 ```
 
+Every page and API route needs the `AI-CRAWLER` realm role from Keycloak's staff realm. That means a person signed in
+through Keycloak, or a script or agent with an access token ([Sign-in](#sign-in)).
+
 ## Features
 
 - **Playwright-based crawling** — renders JavaScript-heavy sites via headless Chromium
@@ -27,6 +30,8 @@ Web crawler that uses **Playwright** to scrape websites and stores the content i
 - **Additive recrawls** — recrawls embed and store only content chunks that are not already present
 - **Web UI** — add domains, monitor crawl progress, add new content, or delete domain data
 - **Background processing** — crawls run asynchronously without blocking the API
+- **Sign-in through Keycloak** — staff sign in through the `skill-wanderer-admin` realm and need the `AI-CRAWLER` role
+- **Runs in k3s** — a container image and manifests for the production cluster, next to the Qdrant the chatbot reads
 
 ## Prerequisites
 
@@ -64,8 +69,17 @@ Qdrant dashboard will be available at http://localhost:6333/dashboard
 
 ```bash
 cp .env.example .env
-# Edit .env and add your Gemini API key
+# Edit .env: add your Gemini API key and choose how to sign in (below)
 ```
+
+Choose one:
+
+- `AUTH_DISABLED=true` runs the app without sign-in. It then answers only requests from your own computer, so never
+  set it on a server.
+- Or sign in through Keycloak: `APP_URL=http://localhost:8000`, plus `KEYCLOAK_CLIENT_ID`, `KEYCLOAK_CLIENT_SECRET` and
+  `SESSION_SECRET` for a client whose redirect URI is `http://localhost:8000/auth/callback` ([Sign-in](#sign-in)).
+
+With neither, the app stops at start and lists the missing settings.
 
 ### 4. Run the application
 
@@ -82,14 +96,79 @@ python -m src.scripts.crawl_site https://skill-wanderer.com
 
 ## API Endpoints
 
+Every route except `/auth/*` and `/health/*` needs the `AI-CRAWLER` realm role: a person signed in in the browser, or
+`Authorization: Bearer <access token>`. Without it, `/api/*` answers 401 (no or invalid sign-in) or 403 (no role), and
+pages send the browser to sign in. Browser requests that change something must come from the app's own pages.
+
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/` | Web UI |
 | `POST` | `/api/crawl` | Start crawling a domain (body: `{"url": "..."}`) |
 | `GET` | `/api/domains` | List all crawled domains with stats |
 | `GET` | `/api/status/{domain}` | Get crawl job status |
-| `DELETE` | `/api/domain/{domain}` | Delete all vectors for a domain |
+| `DELETE` | `/api/domain/{domain}` | Delete all vectors for a domain. People only: access tokens get 403 |
 | `GET` | `/api/stats` | Get Qdrant collection statistics |
+| `GET` | `/auth/login` | Sign in through Keycloak (`?returnTo=/path` to come back to a page) |
+| `GET` | `/auth/callback` | Where Keycloak sends the browser back |
+| `POST` | `/auth/logout` | Sign out here and in Keycloak |
+| `GET` | `/health/live` | The process answers |
+| `GET` | `/health/ready` | Qdrant answers |
+
+## Sign-in
+
+The web app and its API answer only people and agents with the realm role `AI-CRAWLER` in Keycloak's staff realm,
+`skill-wanderer-admin`. It is the same realm as the client portal's admin side and the staff MCP servers. The CLI
+(`src.scripts.crawl_site`) doesn't sign in: it writes to Qdrant directly.
+
+- **People** open the app, sign in through Keycloak, and stay signed in through an encrypted, HttpOnly cookie. Whenever
+  Keycloak's access token is about to expire (5 minutes by default), the app asks Keycloak again. Removing the role,
+  disabling the user or ending their Keycloak session therefore locks them out within that time. *Sign out* ends the
+  Keycloak session too, so the next sign-in asks for the password again.
+- **Scripts and agents** send `Authorization: Bearer <access token>`. The token must come from the same realm, list the
+  audience `skill-wanderer-mcp`, and carry the realm role, as for the realm's other staff APIs. They can start crawls
+  and read their status, but only people can delete a domain's data.
+
+The log names who started each crawl and who deleted which domain.
+
+### Keycloak setup
+
+In the realm `skill-wanderer-admin`:
+
+1. *Realm roles* › *Create role*: `AI-CRAWLER`. Assign it to the staff who crawl, in *Users* › the user ›
+   *Role mapping* (or to a group). Only the realm role counts: a client role with the same name doesn't open anything.
+2. *Clients* › *Create client*, client ID `ai-crawler`:
+   - *Client authentication* on. *Authentication flow*: *Standard flow* only.
+   - *Valid redirect URIs*: `https://ai-crawler.skill-wanderer.com/auth/callback`.
+   - *Advanced* › *Proof Key for Code Exchange Code Challenge Method*: `S256`.
+   - Keep the default client scopes: `basic` carries the user id and `roles` the realm roles.
+3. Copy the secret from *Credentials* into `KEYCLOAK_CLIENT_SECRET`.
+
+To sign in to a copy running on your own computer, create a second client the same way, with the redirect URI
+`http://localhost:8000/auth/callback`. Don't add a localhost address to the production client.
+
+### Agents
+
+An agent that runs on its own gets its own confidential client, so the log shows its crawls under its own name:
+
+1. *Create client*: client ID such as `agent-ai-crawler`. *Client authentication* on. *Authentication flow*:
+   *Service accounts roles* only.
+2. *Service accounts roles* › *Assign role* › filter by realm roles › `AI-CRAWLER`.
+3. *Client scopes* › `agent-ai-crawler-dedicated` › *Configure a new mapper* › *Audience*: *Included Custom Audience*
+   `skill-wanderer-mcp`, *Add to access token* on.
+4. Copy the secret from *Credentials* into the agent's own secret store.
+
+```bash
+TOKEN=$(curl -s https://sso.skill-wanderer.com/realms/skill-wanderer-admin/protocol/openid-connect/token \
+  -d grant_type=client_credentials -d client_id=agent-ai-crawler --data-urlencode client_secret="$AGENT_SECRET" \
+  | jq -r .access_token)
+curl -H "Authorization: Bearer $TOKEN" https://ai-crawler.skill-wanderer.com/api/domains
+curl -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"url": "https://example.com"}' https://ai-crawler.skill-wanderer.com/api/crawl
+```
+
+Other clients in the realm that add the `skill-wanderer-mcp` audience, such as the shared `skill-wanderer-mcp` client
+and the admin front end's, issue tokens the crawler accepts too. The realm role still decides: only users with
+`AI-CRAWLER` get in.
 
 ## Project Structure
 
@@ -99,14 +178,38 @@ src/
 ├── __main__.py          # Entry point (uvicorn server)
 ├── app.py               # FastAPI application + routes
 ├── config.py            # Settings from .env
+├── auth/
+│   ├── keycloak.py      # Keycloak: sign-in endpoints and token signature checks
+│   ├── session.py       # The encrypted session cookie
+│   ├── service.py       # Who may call: sessions, access tokens, the realm role
+│   └── web.py           # Sign-in routes and the middleware in front of every route
 ├── services/
 │   ├── crawler.py       # Playwright web crawler
 │   └── vector_store.py  # Qdrant + Gemini embeddings
 └── scripts/
     └── crawl_site.py    # CLI crawl script
 public/
-    └── index.html       # Web UI
+├── index.html           # Web UI
+└── auth.html            # Sign-in, sign-out and "no access" pages
+tests/                   # unittest suites
+k8s/                     # Deployment for the production k3s cluster
+Dockerfile               # The app with headless Chromium
 ```
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -t .
+```
+
+The sign-in tests run against a fake Keycloak, so nothing else needs to be running.
+
+## Deploying
+
+The production crawler runs in the k3s cluster, next to the Qdrant the chatbot reads. Pushing a `v*.*.*` tag runs the
+tests and builds the image. The workflow then checks that the image starts, refuses requests without sign-in, and runs
+Chromium, and only then publishes it to `ghcr.io/skill-wanderer/crawl-data-for-ai`.
+[k8s/README.md](k8s/README.md) covers configuring, deploying and upgrading.
 
 ## How It Works
 

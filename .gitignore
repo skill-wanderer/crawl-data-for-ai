@@ -10,3 +10,7 @@ venv/
 node_modules/
 qdrant_storage/
 *.log
+
+# Local DevOps notes and credentials (Gemini, Qdrant, k3s access for crawling). Never commit.
+/dev-op/
+/devops/

@@ -1,0 +1,133 @@
+# Apply environment.local.yaml (made from environment.yaml) first; see README.md in this folder.
+#
+# There is no Namespace here on purpose: the crawler runs in the existing `ai` namespace, next to pathfinder-chatbot,
+# which reads what it stores. Deleting these resources must never delete that namespace.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-crawler
+  namespace: ai
+  labels:
+    app.kubernetes.io/name: ai-crawler
+    app.kubernetes.io/part-of: crawl-data-for-ai
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  progressDeadlineSeconds: 600
+  # Crawl jobs and their progress live in the pod's memory, so exactly one pod runs at a time: a rollout stops the old
+  # pod first. A crawl the rollout interrupts picks up from what is already stored when it is started again.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ai-crawler
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ai-crawler
+        app.kubernetes.io/part-of: crawl-data-for-ai
+    spec:
+      automountServiceAccountToken: false
+      # Service links would put variables such as QDRANT_PORT=tcp://... into the environment if a Service of that
+      # name ever appeared in the namespace, and override the settings below.
+      enableServiceLinks: false
+      # Shutting down cancels running crawls; the page being stored finishes first.
+      terminationGracePeriodSeconds: 60
+      # The publishing workflow builds linux/amd64 only.
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      # For a private GHCR package, create this Secret in the namespace and uncomment these lines (kustomization.yaml
+      # does this for production).
+      # imagePullSecrets:
+      #   - name: ghcr-pull-secret
+      containers:
+        - name: app
+          # Pin a published version (for example :1.0.0) or digest for production; kustomization.yaml does.
+          image: ghcr.io/skill-wanderer/crawl-data-for-ai:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: ai-crawler-config
+            - secretRef:
+                name: ai-crawler-secrets
+          volumeMounts:
+            # The root file system is read-only; Chromium writes its profile here.
+            - name: tmp
+              mountPath: /tmp
+            # Chromium shares memory between its processes through /dev/shm; the container default (64 MiB) is too
+            # small for large pages.
+            - name: shm
+              mountPath: /dev/shm
+          resources:
+            requests:
+              cpu: 100m
+              memory: 384Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          # The app answers once it has reached Qdrant, which it retries for a while at startup.
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          # Not ready while Qdrant doesn't answer: nothing can be crawled or listed then.
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-crawler
+  namespace: ai
+  labels:
+    app.kubernetes.io/name: ai-crawler
+    app.kubernetes.io/part-of: crawl-data-for-ai
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ai-crawler
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

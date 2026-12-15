@@ -1,9 +1,36 @@
-from pydantic_settings import BaseSettings
 from functools import lru_cache
+
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
     gemini_api_key: str = ""
+
+    # --- Sign-in (Keycloak) for the web app and its API ---
+    # The web app answers only people and agents with the realm role below. The
+    # CLI (src.scripts.crawl_site) doesn't read these settings.
+    #
+    # Public origin people open the app at, e.g. https://ai-crawler.skill-wanderer.com,
+    # without a path or trailing slash. Keycloak sends browsers back to it +
+    # /auth/callback, and browser requests that change something must come from it.
+    app_url: str = ""
+    # The staff realm, exactly as in the tokens' "iss" claim.
+    keycloak_issuer: str = ""
+    # This app's own confidential client in that realm (standard flow with PKCE).
+    keycloak_client_id: str = "ai-crawler"
+    keycloak_client_secret: SecretStr = SecretStr("")
+    # Realm role every caller needs. A client role with the same name doesn't count.
+    keycloak_required_role: str = "AI-CRAWLER"
+    # Access tokens sent as "Authorization: Bearer" must list this audience. The
+    # staff realm's shared MCP client and the admin front end's client add it; the
+    # realm role decides what each app opens.
+    keycloak_audience: str = "skill-wanderer-mcp"
+    # Encrypts the session cookie: at least 32 characters. Changing it signs everyone out.
+    session_secret: SecretStr = SecretStr("")
+    # Local development only: no sign-in, and the app answers requests from this
+    # computer only. Never set it on a server.
+    auth_disabled: bool = False
 
     # --- Qdrant connection ---
     qdrant_host: str = "localhost"

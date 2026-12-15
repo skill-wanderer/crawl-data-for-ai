@@ -1,0 +1,50 @@
+# Copy to environment.local.yaml (git-ignored), replace the placeholders, and apply it before deployment.yaml.
+# Keep real values only in the local copy; see README.md in this folder.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ai-crawler-config
+  namespace: ai
+data:
+  # The public HTTPS address the Cloudflare tunnel routes to the Service, without a trailing slash. Keycloak sends
+  # browsers back to it + /auth/callback, and browser requests that change something must come from it.
+  APP_URL: "https://ai-crawler.skill-wanderer.com"
+
+  # The staff realm, as in the tokens' "iss" claim: the same realm as the client portal's admin side,
+  # client-email-mcp and skill-wanderer-mcp.
+  KEYCLOAK_ISSUER: "https://sso.skill-wanderer.com/realms/skill-wanderer-admin"
+  # This app's confidential client in that realm, and the realm role every person and agent needs.
+  KEYCLOAK_CLIENT_ID: "ai-crawler"
+  KEYCLOAK_REQUIRED_ROLE: "AI-CRAWLER"
+  # Access tokens from scripts and agents must list this audience, as for the realm's other staff APIs.
+  KEYCLOAK_AUDIENCE: "skill-wanderer-mcp"
+
+  # The Qdrant that the chatbot reads, at an address the pod can reach. It must not be reachable from the internet.
+  QDRANT_HOST: "qdrant.example.internal"
+  QDRANT_PORT: "6333"
+  QDRANT_GRPC_PORT: "6334"
+  QDRANT_PREFER_GRPC: "false"
+  QDRANT_HTTPS: "false"
+  QDRANT_COLLECTION: "website_pages"
+  # Seconds per request. Inside the cluster Qdrant is close by; the long default is for tunnels.
+  QDRANT_TIMEOUT: "60"
+
+  # Must match the collection: changing them means re-embedding everything.
+  EMBEDDING_MODEL: "gemini-embedding-001"
+  EMBEDDING_DIMENSION: "3072"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ai-crawler-secrets
+  namespace: ai
+type: Opaque
+stringData:
+  GEMINI_API_KEY: "REPLACE_ME"
+  # From the ai-crawler client's Credentials tab in the staff realm.
+  KEYCLOAK_CLIENT_SECRET: "REPLACE_ME"
+  # At least 32 characters: python -c "import secrets; print(secrets.token_urlsafe(48))"
+  # It encrypts the session cookie; changing it signs everyone out.
+  SESSION_SECRET: "REPLACE_ME"
+  # Empty when Qdrant has no API key.
+  QDRANT_API_KEY: ""
