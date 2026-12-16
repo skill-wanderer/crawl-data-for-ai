@@ -9,7 +9,7 @@ resources:
 # (digest: sha256:...), so the pod runs exactly the image that was checked.
 images:
   - name: ghcr.io/skill-wanderer/crawl-data-for-ai
-    digest: sha256:c759528bcfd59a77e9abaf00af4f7560ffe501314192affc08e9a745ef98ffdf
+    digest: sha256:5db0173b95d8a3bcfcf485ac76b4b930683a1f6a63dce01ea64e586a88655a5d
 
 # The production cluster pulls GHCR images with the `github-pull` Secret, which the ai namespace holds.
 patches:
