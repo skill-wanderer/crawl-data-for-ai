@@ -7,6 +7,7 @@ Uses Google Gemini API for generating text embeddings.
 
 import hashlib
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -42,6 +43,38 @@ _RETRYABLE_EXCEPTIONS = (
     ResponseHandlingException,
     grpc.RpcError,
 )
+
+# Collection names a caller may choose. qdrant-client pastes the name into REST paths without
+# escaping it, so characters that would change the request, such as "/" and "?", must not pass.
+_COLLECTION_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}")
+
+
+def resolve_collection(name: str | None, default: str) -> str:
+    """Return the collection a caller chose, or default when they chose none.
+
+    Raises ValueError for a name that isn't 1-255 letters, digits, "_", "-" and ".", starting
+    with a letter, digit or "_". The configured default is used as it is.
+    """
+    if name is None or name == default:
+        return default
+    if not _COLLECTION_NAME.fullmatch(name):
+        raise ValueError(
+            f"{name!r} can't be a collection name here: use up to 255 letters, digits, '_', '-' "
+            "and '.', starting with a letter, digit or '_'."
+        )
+    return name
+
+
+class CollectionError(Exception):
+    """Crawls can't write to this collection."""
+
+
+class CollectionNotFound(CollectionError):
+    """The collection doesn't exist, and the caller didn't ask to create it."""
+
+
+class CollectionMismatch(CollectionError):
+    """The collection holds vectors that the crawler's embeddings don't fit."""
 
 
 def _chunk_text(text: str, chunk_size: int | None = None, overlap: int | None = None) -> list[str]:
@@ -82,6 +115,8 @@ class AdditiveCrawlSession:
 
     domain: str
     crawl_id: str
+    # The Qdrant collection this crawl stores its chunks in.
+    collection: str
     added: int = 0
     skipped: int = 0
     pages_processed: int = 0
@@ -109,7 +144,6 @@ class VectorStore:
             self.settings.qdrant_timeout,
         )
         self.gemini_client = genai.Client(api_key=self.settings.gemini_api_key)
-        self._ensure_collection()
 
     # --- Retry helper ---
 
@@ -142,22 +176,103 @@ class VectorStore:
 
         raise AssertionError("unreachable")
 
-    def _ensure_collection(self):
-        """Create collection if it doesn't exist."""
-        existing = self._with_retry("get_collections", lambda: self.client.get_collections())
-        collections = [c.name for c in existing.collections]
-        if self.settings.qdrant_collection not in collections:
+    # --- Collections ---
+
+    def _collection(self, name: str | None) -> str:
+        """The collection to use: name, or QDRANT_COLLECTION when it is None."""
+        return resolve_collection(name, self.settings.qdrant_collection)
+
+    def _collection_names(self) -> list[str]:
+        response = self._with_retry("get_collections", lambda: self.client.get_collections())
+        return sorted(c.name for c in response.collections)
+
+    @staticmethod
+    def _not_found(name: str, names: list[str]) -> CollectionNotFound:
+        return CollectionNotFound(
+            f"Qdrant has no collection {name!r}. Its collections: {', '.join(names) or 'none'}."
+        )
+
+    def _require_collection(self, name: str) -> None:
+        names = self._collection_names()
+        if name not in names:
+            raise self._not_found(name, names)
+
+    def _collection_info(self, name: str):
+        return self._with_retry(f"get collection {name}", lambda: self.client.get_collection(name))
+
+    def _vector_problem(self, info) -> str | None:
+        """Why the crawler's embeddings don't fit a collection, or None when they do."""
+        vectors = info.config.params.vectors
+        dimension = self.settings.embedding_dimension
+        if not isinstance(vectors, VectorParams) or vectors.multivector_config is not None:
+            return "it doesn't hold one plain, unnamed vector per point, which is what the crawler writes"
+        if vectors.size != dimension:
+            return (
+                f"it holds {vectors.size}-dim vectors, but the crawler's embeddings have "
+                f"{dimension} (EMBEDDING_DIMENSION)"
+            )
+        return None
+
+    def _create_collection(self, name: str) -> None:
+        try:
             self._with_retry(
-                "create_collection",
+                f"create collection {name}",
                 lambda: self.client.create_collection(
-                    collection_name=self.settings.qdrant_collection,
+                    collection_name=name,
                     vectors_config=VectorParams(
                         size=self.settings.embedding_dimension,
                         distance=Distance.COSINE,
                     ),
                 ),
             )
-            logger.info(f"Created collection: {self.settings.qdrant_collection}")
+        except Exception:
+            # Another request created it first, or Qdrant did before a retried call timed out.
+            if name in self._collection_names():
+                return
+            raise
+        logger.info("Created collection: %s", name)
+
+    def prepare_collection(self, collection: str | None = None, *, create: bool = False) -> str:
+        """Make sure crawls can write to a collection, and return its name.
+
+        The collection is QDRANT_COLLECTION unless named. A missing one is created when create is
+        true, and QDRANT_COLLECTION always is. Any other missing collection raises
+        CollectionNotFound, so a mistyped name doesn't start a new collection that nothing reads.
+        A collection that doesn't hold one unnamed EMBEDDING_DIMENSION vector per point raises
+        CollectionMismatch: the crawler couldn't store its embeddings there.
+        """
+        name = self._collection(collection)
+        names = self._collection_names()
+        if name not in names:
+            if not create and name != self.settings.qdrant_collection:
+                raise self._not_found(name, names)
+            self._create_collection(name)
+        problem = self._vector_problem(self._collection_info(name))
+        if problem:
+            raise CollectionMismatch(f"Crawls can't write to {name!r}: {problem}.")
+        return name
+
+    def list_collections(self) -> list[dict]:
+        """Every collection in Qdrant, and whether crawls can write to it."""
+        default = self.settings.qdrant_collection
+        collections = []
+        for name in self._collection_names():
+            if name != default and not _COLLECTION_NAME.fullmatch(name):
+                # Not looked up: qdrant-client would put the name into a REST path unescaped.
+                points_count = None
+                problem = "its name has characters the crawler doesn't accept"
+            else:
+                info = self._collection_info(name)
+                points_count = info.points_count
+                problem = self._vector_problem(info)
+            collections.append({
+                "name": name,
+                "default": name == default,
+                "points_count": points_count,
+                "usable": problem is None,
+                "problem": problem,
+            })
+        return collections
 
     def _get_embeddings(self, texts: list[str]) -> list[list[float]]:
         """Generate embeddings for a list of texts using Gemini."""
@@ -176,7 +291,7 @@ class VectorStore:
         return embeddings
 
     def _get_existing_chunk_keys(
-        self, domain: str, url: str | None = None
+        self, domain: str, url: str | None = None, collection: str | None = None
     ) -> set[tuple[str, str]]:
         """Return stored ``(url, content_hash)`` keys, optionally for one URL.
 
@@ -184,6 +299,7 @@ class VectorStore:
         it from their stored text during the transition instead of duplicating
         those vectors on the first additive recrawl.
         """
+        collection_name = self._collection(collection)
         domain_clean = self._clean_domain(domain)
         must = [FieldCondition(key="domain", match=MatchValue(value=domain_clean))]
         if url:
@@ -196,7 +312,7 @@ class VectorStore:
             points, next_offset = self._with_retry(
                 "scroll existing chunks",
                 lambda o=offset: self.client.scroll(
-                    collection_name=self.settings.qdrant_collection,
+                    collection_name=collection_name,
                     scroll_filter=existing_filter,
                     limit=self.settings.qdrant_scroll_batch_size,
                     offset=o,
@@ -219,13 +335,18 @@ class VectorStore:
         return existing
 
     def start_additive_crawl(
-        self, domain: str, crawl_id: str | None = None
+        self, domain: str, crawl_id: str | None = None, collection: str | None = None
     ) -> AdditiveCrawlSession:
-        """Create progress state for a streaming, additive domain crawl."""
+        """Create progress state for a streaming, additive domain crawl.
+
+        Its chunks go into collection, or QDRANT_COLLECTION when it is None. Call
+        prepare_collection first: this method doesn't contact Qdrant.
+        """
         domain_clean = self._clean_domain(domain)
         return AdditiveCrawlSession(
             domain=domain_clean,
             crawl_id=crawl_id or str(uuid.uuid4()),
+            collection=self._collection(collection),
         )
 
     def store_page(
@@ -254,7 +375,7 @@ class VectorStore:
         page_text += f"\n{page.content}"
 
         chunks = _chunk_text(page_text)
-        existing_keys = self._get_existing_chunk_keys(session.domain, page.url)
+        existing_keys = self._get_existing_chunk_keys(session.domain, page.url, session.collection)
         added_for_page = 0
         for idx, chunk in enumerate(chunks):
             content_hash = _content_hash(chunk)
@@ -292,7 +413,7 @@ class VectorStore:
             self._with_retry(
                 f"upsert chunk {idx + 1}/{len(chunks)} from {page.url}",
                 lambda p=point: self.client.upsert(
-                    collection_name=self.settings.qdrant_collection,
+                    collection_name=session.collection,
                     points=[p],
                 ),
             )
@@ -313,8 +434,13 @@ class VectorStore:
         session.pages_processed += 1
         return added_for_page
 
-    def store_pages(self, pages: list[CrawledPage], crawl_id: str | None = None) -> int:
-        """Add only previously unseen page chunks to Qdrant.
+    def store_pages(
+        self,
+        pages: list[CrawledPage],
+        crawl_id: str | None = None,
+        collection: str | None = None,
+    ) -> int:
+        """Add only previously unseen page chunks to a collection (QDRANT_COLLECTION by default).
 
         A chunk is considered existing when its source URL and exact embedded
         text match a stored point in the same domain. Existing points are never
@@ -331,7 +457,7 @@ class VectorStore:
         for page in pages:
             domain = self._clean_domain(page.domain)
             if domain not in sessions:
-                sessions[domain] = self.start_additive_crawl(domain, crawl_id)
+                sessions[domain] = self.start_additive_crawl(domain, crawl_id, collection)
             self.store_page(page, sessions[domain])
 
         added = sum(session.added for session in sessions.values())
@@ -356,8 +482,13 @@ class VectorStore:
             .split("/")[0]
         )
 
-    def delete_by_domain(self, domain: str) -> int:
-        """Delete all points for a domain. Returns count of deleted points."""
+    def delete_by_domain(self, domain: str, collection: str | None = None) -> int:
+        """Delete all points for a domain from a collection (QDRANT_COLLECTION by default).
+
+        Returns count of deleted points.
+        """
+        collection_name = self._collection(collection)
+        self._require_collection(collection_name)
         domain_clean = self._clean_domain(domain)
 
         conditions = Filter(
@@ -367,7 +498,7 @@ class VectorStore:
         count_result = self._with_retry(
             "count",
             lambda: self.client.count(
-                collection_name=self.settings.qdrant_collection,
+                collection_name=collection_name,
                 count_filter=conditions,
                 exact=True,
             ),
@@ -378,16 +509,18 @@ class VectorStore:
             self._with_retry(
                 "delete",
                 lambda: self.client.delete(
-                    collection_name=self.settings.qdrant_collection,
+                    collection_name=collection_name,
                     points_selector=conditions,
                 ),
             )
-            logger.info(f"Deleted {count} vectors for domain: {domain_clean}")
+            logger.info("Deleted %d vectors for domain %s from %s", count, domain_clean, collection_name)
 
         return count
 
-    def get_domain_stats(self) -> dict[str, int]:
-        """Get count of stored vectors per domain."""
+    def get_domain_stats(self, collection: str | None = None) -> dict[str, int]:
+        """Get count of stored vectors per domain in a collection (QDRANT_COLLECTION by default)."""
+        collection_name = self._collection(collection)
+        self._require_collection(collection_name)
         # Scroll through all points to aggregate domain stats
         stats: dict[str, int] = {}
         offset = None
@@ -395,7 +528,7 @@ class VectorStore:
             points, next_offset = self._with_retry(
                 "scroll",
                 lambda o=offset: self.client.scroll(
-                    collection_name=self.settings.qdrant_collection,
+                    collection_name=collection_name,
                     limit=self.settings.qdrant_scroll_batch_size,
                     offset=o,
                     with_payload=["domain"],
@@ -412,14 +545,13 @@ class VectorStore:
 
         return stats
 
-    def get_collection_info(self) -> dict:
-        """Get collection statistics."""
-        info = self._with_retry(
-            "get_collection",
-            lambda: self.client.get_collection(self.settings.qdrant_collection),
-        )
+    def get_collection_info(self, collection: str | None = None) -> dict:
+        """Get statistics for a collection (QDRANT_COLLECTION by default)."""
+        collection_name = self._collection(collection)
+        self._require_collection(collection_name)
+        info = self._collection_info(collection_name)
         return {
-            "name": self.settings.qdrant_collection,
+            "name": collection_name,
             "vectors_count": info.vectors_count,
             "points_count": info.points_count,
             "status": info.status.value,

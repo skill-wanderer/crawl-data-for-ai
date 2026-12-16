@@ -25,6 +25,8 @@ through Keycloak, or a script or agent with an access token ([Sign-in](#sign-in)
 
 - **Playwright-based crawling** — renders JavaScript-heavy sites via headless Chromium
 - **Domain-scoped storage** — each crawled page stores its root domain, ready for future subdomain support
+- **Choose the collection** — crawl into any Qdrant collection the embeddings fit, picked on the page, in the API or
+  on the command line ([Collections](#collections))
 - **Qdrant vector database** — stores chunked page content as embeddings for semantic search
 - **Gemini embeddings** — uses Google's latest embedding model
 - **Additive recrawls** — recrawls embed and store only content chunks that are not already present
@@ -92,6 +94,7 @@ Open http://localhost:8000 in your browser.
 **CLI crawl (standalone):**
 ```bash
 python -m src.scripts.crawl_site https://skill-wanderer.com
+python -m src.scripts.crawl_site https://skill-wanderer.com --collection docs_pages   # into another collection
 ```
 
 ## API Endpoints
@@ -103,16 +106,43 @@ pages send the browser to sign in. Browser requests that change something must c
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/` | Web UI |
-| `POST` | `/api/crawl` | Start crawling a domain (body: `{"url": "..."}`) |
-| `GET` | `/api/domains` | List all crawled domains with stats |
+| `POST` | `/api/crawl` | Start crawling a domain (body: `{"url": "...", "collection": "..."}`; `collection` is optional) |
+| `GET` | `/api/collections` | List the Qdrant collections, the default one, and which ones crawls can write to |
+| `GET` | `/api/domains` | List the crawled domains in a collection, with stats |
 | `GET` | `/api/status/{domain}` | Get crawl job status |
-| `DELETE` | `/api/domain/{domain}` | Delete all vectors for a domain. People only: access tokens get 403 |
+| `DELETE` | `/api/domain/{domain}` | Delete all vectors for a domain from a collection. People only: access tokens get 403 |
 | `GET` | `/api/stats` | Get Qdrant collection statistics |
 | `GET` | `/auth/login` | Sign in through Keycloak (`?returnTo=/path` to come back to a page) |
 | `GET` | `/auth/callback` | Where Keycloak sends the browser back |
 | `POST` | `/auth/logout` | Sign out here and in Keycloak |
 | `GET` | `/health/live` | The process answers |
 | `GET` | `/health/ready` | Qdrant answers |
+
+The routes that read or delete a collection's data take `?collection=`. Without it they use `QDRANT_COLLECTION`.
+
+## Collections
+
+Crawls store pages in the Qdrant collection `QDRANT_COLLECTION` (`website_pages` unless set) unless they name another
+one. Each chatbot can read its own collection, so one crawler can feed several.
+
+- **On the page**, pick the collection at the top. The stats, the domain list, *Add New Content* and *Delete* then work
+  on that collection, and the address (`?collection=`) keeps the choice. *New collection…* names one that doesn't exist
+  yet: the first crawl into it creates it.
+- **In the API**, send `"collection"` with `POST /api/crawl`, and `?collection=` to `GET /api/domains`, `GET /api/stats`,
+  `GET /api/status/{domain}` and `DELETE /api/domain/{domain}`.
+- **On the command line**, pass `--collection NAME`.
+
+Before it crawls anything, a crawl refuses:
+
+- a collection that doesn't exist, unless the crawl asks to create it with `"create_collection": true` or
+  `--create-collection`. A mistyped name therefore stops the crawl instead of starting a collection no chatbot reads.
+  `QDRANT_COLLECTION` itself is created whenever it is missing.
+- a collection the embeddings don't fit. The crawler writes one unnamed `EMBEDDING_DIMENSION` vector per chunk, so a
+  collection with another vector size, named vectors or multivectors can't take them.
+- a name other than up to 255 letters, digits, `_`, `-` and `.`, starting with a letter, digit or `_`.
+
+Domains are crawled, listed and deleted per collection. The same site can be in several collections, and a recrawl
+adds only the chunks missing from the collection it writes to.
 
 ## Sign-in
 

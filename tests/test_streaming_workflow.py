@@ -44,8 +44,8 @@ class FakeStreamingStore:
     def __init__(self, events):
         self.events = events
 
-    def start_additive_crawl(self, domain):
-        self.events.append(("session", domain))
+    def start_additive_crawl(self, domain, crawl_id=None, collection=None):
+        self.events.append(("session", domain, collection))
         return SimpleNamespace(added=0)
 
     def store_page(self, page, session, on_checkpoint=None):
@@ -66,20 +66,21 @@ class StreamingWorkflowTests(unittest.IsolatedAsyncioTestCase):
         store = FakeStreamingStore(FakeStreamingCrawler.events)
 
         with patch.object(app_module, "WebCrawler", FakeStreamingCrawler):
-            await app_module.crawl_and_store("https://example.com", store)
+            await app_module.crawl_and_store("https://example.com", store, "docs_pages")
 
         self.assertEqual(
             FakeStreamingCrawler.events,
             [
-                ("session", "example.com"),
+                ("session", "example.com", "docs_pages"),
                 ("crawl", "https://example.com/one"),
                 ("store", "https://example.com/one"),
                 ("crawl", "https://example.com/two"),
                 ("store", "https://example.com/two"),
             ],
         )
+        # Jobs are kept per collection: the same domain can be crawled into several.
         self.assertEqual(
-            app_module.crawl_jobs["example.com"],
+            app_module.crawl_jobs[("docs_pages", "example.com")],
             {
                 "status": "completed",
                 "pages_crawled": 2,

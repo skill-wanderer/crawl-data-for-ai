@@ -2,16 +2,54 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
+from qdrant_client.models import (
+    CollectionStatus,
+    Distance,
+    MultiVectorComparator,
+    MultiVectorConfig,
+    VectorParams,
+)
+
 from src.services.crawler import CrawledPage
-from src.services.vector_store import VectorStore, _content_hash, _point_id
+from src.services.vector_store import (
+    CollectionMismatch,
+    CollectionNotFound,
+    VectorStore,
+    _content_hash,
+    _point_id,
+    resolve_collection,
+)
+
+# What the crawler's 3-dim test embeddings fit.
+VECTORS = VectorParams(size=3, distance=Distance.COSINE)
 
 
 class FakeQdrantClient:
-    def __init__(self, existing_payloads=None):
+    def __init__(self, existing_payloads=None, collections=None):
         self.existing_payloads = existing_payloads or []
+        # Collection name -> its vectors config, as Qdrant reports it.
+        self.collections = dict(collections) if collections is not None else {"test_collection": VECTORS}
+        self.created = []
+        self.deleted_from = []
         self.upserted = []
         self.upsert_call_sizes = []
+        self.upsert_collections = []
         self.scroll_calls = []
+
+    def get_collections(self):
+        return SimpleNamespace(collections=[SimpleNamespace(name=name) for name in self.collections])
+
+    def get_collection(self, collection_name):
+        return SimpleNamespace(
+            config=SimpleNamespace(params=SimpleNamespace(vectors=self.collections[collection_name])),
+            vectors_count=None,
+            points_count=len(self.existing_payloads),
+            status=CollectionStatus.GREEN,
+        )
+
+    def create_collection(self, collection_name, vectors_config):
+        self.created.append((collection_name, vectors_config))
+        self.collections[collection_name] = vectors_config
 
     def scroll(self, **kwargs):
         self.scroll_calls.append(kwargs)
@@ -21,21 +59,29 @@ class FakeQdrantClient:
     def upsert(self, **kwargs):
         points = kwargs["points"]
         self.upsert_call_sizes.append(len(points))
+        self.upsert_collections.append(kwargs["collection_name"])
         self.upserted.extend(points)
         self.existing_payloads.extend(point.payload for point in points)
 
+    def count(self, **kwargs):
+        return SimpleNamespace(count=2)
 
-def make_store(existing_payloads=None):
+    def delete(self, **kwargs):
+        self.deleted_from.append(kwargs["collection_name"])
+
+
+def make_store(existing_payloads=None, collections=None):
     store = VectorStore.__new__(VectorStore)
     store.settings = SimpleNamespace(
         qdrant_collection="test_collection",
+        embedding_dimension=3,
         qdrant_scroll_batch_size=100,
         qdrant_upsert_batch_size=10,
         qdrant_max_retries=1,
         qdrant_retry_base_delay=0,
         qdrant_retry_max_delay=0,
     )
-    store.client = FakeQdrantClient(existing_payloads)
+    store.client = FakeQdrantClient(existing_payloads, collections)
     store._get_embeddings = Mock(side_effect=lambda texts: [[0.1] for _ in texts])
     return store
 
@@ -174,6 +220,140 @@ class AdditiveStoreTests(unittest.TestCase):
             store._get_embeddings.call_args_list,
             [call([chunks[1]]), call([chunks[2]])],
         )
+
+
+class CollectionTests(unittest.TestCase):
+    page = CrawledPage(
+        url="https://example.com/about",
+        domain="example.com",
+        title="About",
+        content="This is enough page content for a collection test.",
+    )
+
+    def test_a_crawl_reads_and_writes_only_the_collection_it_was_started_for(self):
+        store = make_store(collections={"test_collection": VECTORS, "docs_pages": VECTORS})
+        session = store.start_additive_crawl("example.com", crawl_id="crawl-test", collection="docs_pages")
+
+        store.store_page(self.page, session)
+
+        self.assertEqual(session.collection, "docs_pages")
+        self.assertEqual([c["collection_name"] for c in store.client.scroll_calls], ["docs_pages"])
+        self.assertEqual(store.client.upsert_collections, ["docs_pages"])
+
+    def test_without_a_collection_crawls_use_the_default(self):
+        store = make_store()
+        store.store_pages([self.page], crawl_id="crawl-test")
+        self.assertEqual(store.client.upsert_collections, ["test_collection"])
+
+    def test_a_missing_collection_is_created_only_when_asked(self):
+        store = make_store()
+        with self.assertRaisesRegex(CollectionNotFound, r"'new_pages'.*test_collection"):
+            store.prepare_collection("new_pages")
+        self.assertEqual(store.client.created, [])
+
+        self.assertEqual(store.prepare_collection("new_pages", create=True), "new_pages")
+        self.assertEqual(store.client.created, [("new_pages", VECTORS)])
+
+    def test_the_default_collection_is_created_when_missing(self):
+        store = make_store(collections={})
+        self.assertEqual(store.prepare_collection(), "test_collection")
+        self.assertEqual(store.client.created, [("test_collection", VECTORS)])
+
+    def test_an_existing_collection_is_used_as_it_is(self):
+        store = make_store(collections={"test_collection": VECTORS, "docs_pages": VECTORS})
+        self.assertEqual(store.prepare_collection("docs_pages", create=True), "docs_pages")
+        self.assertEqual(store.client.created, [])
+
+    def test_collections_the_embeddings_dont_fit_are_refused(self):
+        store = make_store(collections={
+            "small": VectorParams(size=768, distance=Distance.COSINE),
+            "named": {"text": VECTORS},
+            "multi": VectorParams(
+                size=3,
+                distance=Distance.COSINE,
+                multivector_config=MultiVectorConfig(comparator=MultiVectorComparator.MAX_SIM),
+            ),
+        })
+        with self.assertRaisesRegex(CollectionMismatch, "768-dim"):
+            store.prepare_collection("small")
+        for name in ("named", "multi"):
+            with self.subTest(name), self.assertRaisesRegex(CollectionMismatch, "unnamed vector"):
+                store.prepare_collection(name)
+
+    def test_a_collection_another_request_created_first_is_used(self):
+        store = make_store()
+
+        def lost_the_race(collection_name, vectors_config):
+            store.client.collections[collection_name] = vectors_config
+            raise RuntimeError(f"Collection `{collection_name}` already exists!")
+
+        store.client.create_collection = lost_the_race
+        self.assertEqual(store.prepare_collection("new_pages", create=True), "new_pages")
+
+    def test_a_create_that_failed_is_reported(self):
+        store = make_store()
+        store.client.create_collection = Mock(side_effect=RuntimeError("disk full"))
+        with self.assertRaisesRegex(RuntimeError, "disk full"):
+            store.prepare_collection("new_pages", create=True)
+
+    def test_names_that_could_change_a_qdrant_request_are_refused(self):
+        for name in ("website_pages", "docs-2024.v1", "_private", "x" * 255):
+            with self.subTest(name=name):
+                self.assertEqual(resolve_collection(name, "website_pages"), name)
+        bad = ("", "a/b", "../x", "x?y", "a#b", "a b", "-flag", ".hidden", "x" * 256, "pagés", "x\n")
+        for name in bad:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                resolve_collection(name, "website_pages")
+        # QDRANT_COLLECTION is used as configured.
+        self.assertEqual(resolve_collection(None, "odd name"), "odd name")
+        self.assertEqual(resolve_collection("odd name", "odd name"), "odd name")
+
+        store = make_store()
+        with self.assertRaises(ValueError):
+            store.start_additive_crawl("example.com", collection="a/b")
+        with self.assertRaises(ValueError):
+            store.delete_by_domain("example.com", "a/b")
+        self.assertEqual(store.client.deleted_from, [])
+
+    def test_the_list_says_which_collections_crawls_can_use(self):
+        store = make_store(collections={
+            "test_collection": VECTORS,
+            "docs_pages": VECTORS,
+            "small": VectorParams(size=768, distance=Distance.COSINE),
+            "odd name": VECTORS,
+        })
+        listed = {c["name"]: c for c in store.list_collections()}
+
+        self.assertEqual(list(listed), ["docs_pages", "odd name", "small", "test_collection"])
+        self.assertEqual(
+            [name for name, c in listed.items() if c["usable"]], ["docs_pages", "test_collection"]
+        )
+        self.assertEqual([name for name, c in listed.items() if c["default"]], ["test_collection"])
+        self.assertIn("768-dim", listed["small"]["problem"])
+        self.assertIn("name", listed["odd name"]["problem"])
+        # Not looked up: its name would go into a REST path unescaped.
+        self.assertIsNone(listed["odd name"]["points_count"])
+
+    def test_reads_and_deletes_use_the_collection_they_name(self):
+        store = make_store(collections={"test_collection": VECTORS, "docs_pages": VECTORS})
+
+        store.get_domain_stats("docs_pages")
+        self.assertEqual(store.client.scroll_calls[-1]["collection_name"], "docs_pages")
+        self.assertEqual(store.get_collection_info("docs_pages")["name"], "docs_pages")
+        self.assertEqual(store.delete_by_domain("example.com", "docs_pages"), 2)
+        self.assertEqual(store.client.deleted_from, ["docs_pages"])
+
+    def test_reads_and_deletes_in_a_missing_collection_are_not_found(self):
+        store = make_store()
+        calls = {
+            "stats": lambda: store.get_domain_stats("nope"),
+            "info": lambda: store.get_collection_info("nope"),
+            "delete": lambda: store.delete_by_domain("example.com", "nope"),
+        }
+        for name, read_or_delete in calls.items():
+            with self.subTest(name), self.assertRaises(CollectionNotFound):
+                read_or_delete()
+        self.assertEqual(store.client.deleted_from, [])
 
 
 if __name__ == "__main__":

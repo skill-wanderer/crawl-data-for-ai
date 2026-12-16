@@ -25,6 +25,7 @@ data:
   QDRANT_GRPC_PORT: "6334"
   QDRANT_PREFER_GRPC: "false"
   QDRANT_HTTPS: "false"
+  # The default collection: crawls go here unless they name another. Created when missing.
   QDRANT_COLLECTION: "website_pages"
   # Seconds per request. Inside the cluster Qdrant is close by; the long default is for tunnels.
   QDRANT_TIMEOUT: "60"

@@ -194,18 +194,21 @@ class FakeKeycloak:
 class FakeVectorStore:
     deleted: list[str] = []
 
-    def get_domain_stats(self) -> dict[str, int]:
+    def prepare_collection(self, collection: str | None = None, *, create: bool = False) -> str:
+        return collection or "website_pages"
+
+    def get_domain_stats(self, collection: str | None = None) -> dict[str, int]:
         return {"example.com": 3}
 
-    def get_collection_info(self) -> dict[str, Any]:
+    def get_collection_info(self, collection: str | None = None) -> dict[str, Any]:
         return {"name": "website_pages", "vectors_count": 3, "points_count": 3, "status": "green"}
 
-    def delete_by_domain(self, domain: str) -> int:
+    def delete_by_domain(self, domain: str, collection: str | None = None) -> int:
         self.deleted.append(domain)
         return 3
 
 
-async def no_crawl(url: str, vector_store: Any) -> None:
+async def no_crawl(url: str, vector_store: Any, collection: str) -> None:
     return None
 
 

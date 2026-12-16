@@ -14,8 +14,12 @@ the README), and never commit `dev-op/` or `.env`.
 ```sh
 .venv/Scripts/python dev-op/crawl.py --check                 # read-only: Qdrant and Gemini accept the credentials
 .venv/Scripts/python dev-op/crawl.py https://example.com     # crawl a site into Qdrant
+.venv/Scripts/python dev-op/crawl.py --check --collection NAME              # read-only: check another collection
+.venv/Scripts/python dev-op/crawl.py https://example.com --collection NAME  # crawl into it
 ```
 
 Use `.venv/bin/python` on Linux and macOS. `crawl.py` opens an SSH tunnel to the production Qdrant on the k3s host,
-loads `dev-op/credentials.env` over `.env`, and runs `src.scripts.crawl_site`. Crawls go straight into the collection
-the live Pathfinder chatbot reads, and only add chunks. Deleting a domain's data needs the owner's go-ahead.
+loads `dev-op/credentials.env` over `.env`, and runs `src.scripts.crawl_site` with the options given. Crawls go
+straight into the collection the live Pathfinder chatbot reads, unless `--collection` names another; that one feeds
+whichever app reads it, so name a collection only when the task does. A collection that doesn't exist stops the crawl
+unless `--create-collection` is given. Crawls only add chunks. Deleting a domain's data needs the owner's go-ahead.

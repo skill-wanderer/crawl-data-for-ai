@@ -103,6 +103,45 @@
             color: #64748b;
         }
 
+        /* Collection picker: the page shows one collection and crawls into it */
+        .collection-bar {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            flex-wrap: wrap;
+            margin-bottom: 1.5rem;
+        }
+
+        .collection-bar label {
+            color: #94a3b8;
+            font-size: 0.85rem;
+        }
+
+        select {
+            min-width: 16rem;
+            padding: 0.5rem 0.75rem;
+            border: 1px solid #475569;
+            border-radius: 8px;
+            background: #0f172a;
+            color: #e2e8f0;
+            font-size: 0.9rem;
+            outline: none;
+        }
+
+        select:focus {
+            border-color: #6366f1;
+        }
+
+        .hint {
+            margin-top: 0.75rem;
+            color: #94a3b8;
+            font-size: 0.85rem;
+        }
+
+        .hint strong {
+            color: #e2e8f0;
+        }
+
         button {
             padding: 0.65rem 1.25rem;
             border: none;
@@ -292,6 +331,13 @@
             </div>
         </header>
 
+        <!-- Which collection the page shows and crawls into -->
+        <div class="collection-bar">
+            <label for="collectionSelect">Qdrant collection</label>
+            <select id="collectionSelect"></select>
+            <button type="button" class="btn-secondary" id="newCollectionBtn">New collection…</button>
+        </div>
+
         <!-- Stats -->
         <div class="stats-bar">
             <div class="stat">
@@ -315,11 +361,15 @@
                 <input type="text" id="urlInput" placeholder="https://skill-wanderer.com" required>
                 <button type="submit" class="btn-primary" id="crawlBtn">Crawl</button>
             </form>
+            <p class="hint">
+                Pages are stored in <strong class="collection-name">the default collection</strong>.<span
+                    id="newCollectionHint" hidden> It's a new collection: the first crawl creates it.</span>
+            </p>
         </div>
 
         <!-- Domains list -->
         <div class="card">
-            <h2>Crawled Domains</h2>
+            <h2>Crawled Domains in <span class="collection-name">the default collection</span></h2>
             <div id="domainsList">
                 <div class="empty-state">No domains crawled yet.</div>
             </div>
@@ -372,13 +422,143 @@
             return api(path, { method: 'DELETE' });
         }
 
+        // --- Collections ---
+        // The page shows one collection and crawls into it: ?collection= in the address, else the server's
+        // default. While it is null, requests leave ?collection= out and the server uses its default.
+        let collection = new URLSearchParams(location.search).get('collection');
+        // Collections Qdrant doesn't have yet, chosen with "New collection…": the first crawl creates them.
+        const newCollections = new Set();
+        // The names the server accepts.
+        const COLLECTION_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}$/;
+        // The collection whose domains the table shows.
+        let domainsShownFor;
+
+        function withCollection(path, name = collection) {
+            if (!name) return path;
+            return `${path}${path.includes('?') ? '&' : '?'}collection=${encodeURIComponent(name)}`;
+        }
+
+        function collectionLabel() {
+            return collection || 'the default collection';
+        }
+
+        async function loadCollections() {
+            let data;
+            try {
+                data = await apiGet('/api/collections');
+            } catch (err) {
+                showToast(`Couldn't list the collections: ${err.message}`, 'error');
+                return;
+            }
+            const existing = new Set(data.collections.map(c => c.name));
+            for (const name of newCollections) {
+                if (existing.has(name)) newCollections.delete(name);
+            }
+            // The first crawl into the default collection creates it, as for any new one.
+            if (!existing.has(data.default)) newCollections.add(data.default);
+            if (collection && !existing.has(collection) && !newCollections.has(collection)) {
+                showToast(`Qdrant has no collection "${collection}". Showing ${data.default} instead.`, 'error');
+                collection = null;
+                const url = new URL(location.href);
+                url.searchParams.delete('collection');
+                history.replaceState(null, '', url);
+            }
+            collection = collection || data.default;
+
+            const select = document.getElementById('collectionSelect');
+            select.replaceChildren();
+            for (const c of data.collections) {
+                const notes = [];
+                if (c.default) notes.push('default');
+                if (!c.usable) notes.push("can't crawl into it");
+                const option = new Option(notes.length ? `${c.name} (${notes.join(', ')})` : c.name, c.name);
+                option.disabled = !c.usable;
+                if (c.problem) option.title = c.problem;
+                select.add(option);
+            }
+            for (const name of newCollections) {
+                select.add(new Option(`${name} (${name === data.default ? 'default, ' : ''}new)`, name));
+            }
+            select.value = collection;
+            showCollectionName();
+        }
+
+        function showCollectionName() {
+            for (const el of document.querySelectorAll('.collection-name')) {
+                el.textContent = collectionLabel();
+            }
+            document.getElementById('newCollectionHint').hidden = !newCollections.has(collection);
+        }
+
+        function chooseCollection(name) {
+            collection = name;
+            const url = new URL(location.href);
+            url.searchParams.set('collection', name);
+            history.replaceState(null, '', url);
+            showCollectionName();
+            // Clear the previous collection's numbers until this one's arrive.
+            for (const id of ['totalVectors', 'totalDomains', 'collectionStatus']) {
+                document.getElementById(id).textContent = '-';
+            }
+            document.getElementById('domainsList').innerHTML = '<div class="empty-state">Loading…</div>';
+            domainsShownFor = undefined;
+            loadStats();
+            loadDomains();
+        }
+
+        document.getElementById('collectionSelect').addEventListener('change', (event) => {
+            chooseCollection(event.target.value);
+        });
+
+        document.getElementById('newCollectionBtn').addEventListener('click', () => {
+            const name = (prompt('Name of the new collection (letters, digits, _, - and .):') || '').trim();
+            if (!name) return;
+            if (!COLLECTION_NAME.test(name)) {
+                showToast(`"${name}" can't be a collection name: use up to 255 letters, digits, _, - and ., starting with a letter, digit or _.`, 'error');
+                return;
+            }
+            const select = document.getElementById('collectionSelect');
+            if (![...select.options].some(o => o.value === name)) {
+                newCollections.add(name);
+                select.add(new Option(`${name} (new)`, name));
+            }
+            select.value = name;
+            chooseCollection(name);
+        });
+
+        // The body of POST /api/crawl: the URL, the collection, and whether the crawl must create it.
+        function crawlBody(url) {
+            const body = { url };
+            if (collection) {
+                body.collection = collection;
+                if (newCollections.has(collection)) body.create_collection = true;
+            }
+            return body;
+        }
+
+        // A crawl into a new collection has created it: list it as Qdrant reports it now.
+        async function collectionCreated(name) {
+            if (!newCollections.delete(name)) return;
+            await loadCollections();
+            loadStats();
+            loadDomains();
+        }
+
         // --- Load stats ---
         async function loadStats() {
+            const shown = collection;
+            if (newCollections.has(shown)) {
+                document.getElementById('totalVectors').textContent = 0;
+                document.getElementById('collectionStatus').textContent = 'new';
+                return;
+            }
             try {
-                const stats = await apiGet('/api/stats');
+                const stats = await apiGet(withCollection('/api/stats', shown));
+                if (shown !== collection) return; // another collection was chosen meanwhile
                 document.getElementById('totalVectors').textContent = stats.points_count ?? 0;
                 document.getElementById('collectionStatus').textContent = stats.status ?? '-';
             } catch {
+                if (shown !== collection) return;
                 document.getElementById('totalVectors').textContent = '?';
                 document.getElementById('collectionStatus').textContent = 'error';
             }
@@ -386,13 +566,27 @@
 
         // --- Load domains ---
         async function loadDomains() {
+            const shown = collection;
+            if (newCollections.has(shown)) {
+                document.getElementById('totalDomains').textContent = 0;
+                renderDomains([], 'No domains yet: the first crawl creates this collection.');
+                domainsShownFor = shown;
+                return;
+            }
             try {
-                const data = await apiGet('/api/domains');
+                const data = await apiGet(withCollection('/api/domains', shown));
+                if (shown !== collection) return; // another collection was chosen meanwhile
                 const domains = data.domains || [];
                 document.getElementById('totalDomains').textContent = domains.length;
                 renderDomains(domains);
+                domainsShownFor = shown;
             } catch {
+                if (shown !== collection) return;
                 document.getElementById('totalDomains').textContent = '?';
+                // Keep this collection's table through a passing error, but never show another's.
+                if (domainsShownFor !== shown) {
+                    renderDomains([], "Couldn't load the domains in this collection.");
+                }
             }
         }
 
@@ -406,10 +600,10 @@
             return map[status] || 'badge-unknown';
         }
 
-        function renderDomains(domains) {
+        function renderDomains(domains, emptyText = 'No domains crawled yet.') {
             const el = document.getElementById('domainsList');
             if (!domains.length) {
-                el.innerHTML = '<div class="empty-state">No domains crawled yet.</div>';
+                el.innerHTML = `<div class="empty-state">${escapeHtml(emptyText)}</div>`;
                 return;
             }
 
@@ -473,11 +667,12 @@
             btn.innerHTML = '<span class="spinner"></span>Starting...';
 
             try {
-                const result = await apiPost('/api/crawl', { url });
+                const result = await apiPost('/api/crawl', crawlBody(url));
                 showToast(result.message, 'success');
                 urlInput.value = '';
+                await collectionCreated(result.collection);
                 // Start polling for this domain
-                pollDomain(result.domain);
+                pollDomain(result.domain, result.collection);
             } catch (err) {
                 showToast(err.message, 'error');
             } finally {
@@ -487,18 +682,18 @@
         });
 
         // --- Poll domain status ---
-        function pollDomain(domain) {
+        function pollDomain(domain, inCollection) {
             const interval = setInterval(async () => {
                 try {
-                    const status = await apiGet(`/api/status/${encodeURIComponent(domain)}`);
+                    const status = await apiGet(withCollection(`/api/status/${encodeURIComponent(domain)}`, inCollection));
                     await loadDomains();
                     await loadStats();
                     if (status.status === 'completed') {
                         clearInterval(interval);
-                        showToast(`Crawl complete for ${domain}: ${status.pages_crawled} pages scanned, ${status.vectors_stored} new vectors added`, 'success');
+                        showToast(`Crawl complete for ${domain} in ${status.collection}: ${status.pages_crawled} pages scanned, ${status.vectors_stored} new vectors added`, 'success');
                     } else if (status.status === 'failed') {
                         clearInterval(interval);
-                        showToast(`Crawl failed for ${domain}: ${status.error}`, 'error');
+                        showToast(`Crawl failed for ${domain} in ${status.collection}: ${status.error}`, 'error');
                     }
                 } catch {
                     clearInterval(interval);
@@ -508,11 +703,11 @@
 
         // --- Recrawl domain ---
         async function recrawlDomain(domain) {
-            if (!confirm(`Scan "${domain}" one URL at a time and immediately add missing content? Existing data will remain unchanged.`)) return;
+            if (!confirm(`Scan "${domain}" one URL at a time and immediately add missing content to ${collectionLabel()}? Existing data will remain unchanged.`)) return;
             try {
-                const result = await apiPost('/api/crawl', { url: `https://${domain}` });
+                const result = await apiPost('/api/crawl', crawlBody(`https://${domain}`));
                 showToast(result.message, 'success');
-                pollDomain(result.domain);
+                pollDomain(result.domain, result.collection);
             } catch (err) {
                 showToast(err.message, 'error');
             }
@@ -520,9 +715,9 @@
 
         // --- Delete domain ---
         async function deleteDomain(domain) {
-            if (!confirm(`Delete all data for "${domain}"? This cannot be undone.`)) return;
+            if (!confirm(`Delete all data for "${domain}" from ${collectionLabel()}? This cannot be undone.`)) return;
             try {
-                const result = await apiDelete(`/api/domain/${encodeURIComponent(domain)}`);
+                const result = await apiDelete(withCollection(`/api/domain/${encodeURIComponent(domain)}`));
                 showToast(result.message, 'success');
                 await loadDomains();
                 await loadStats();
@@ -532,8 +727,10 @@
         }
 
         // --- Initial load ---
-        loadStats();
-        loadDomains();
+        loadCollections().then(() => {
+            loadStats();
+            loadDomains();
+        });
         // Refresh every 10 seconds
         setInterval(() => { loadStats(); loadDomains(); }, 10000);
     </script>

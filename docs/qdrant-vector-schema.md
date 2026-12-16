@@ -17,6 +17,9 @@ The pipeline crawls websites, splits page content into overlapping text chunks, 
 | gRPC Port       | `6334`             | —                  |
 | Collection Name | `website_pages`    | `QDRANT_COLLECTION`|
 
+`QDRANT_COLLECTION` is the default collection. A crawl can name another one, so query the collection your chatbot's
+sites were crawled into. Every collection the crawler writes to has the configuration and payload described here.
+
 The collection is also available via Docker Compose (service `qdrant`). Inside a Docker network, use `qdrant` as the hostname instead of `localhost`.
 
 ---
@@ -200,12 +203,13 @@ results = qdrant.query_points(
 
 | Operation       | Behavior |
 | --------------- | -------- |
-| Re-crawl domain | Existing vectors remain untouched. Only chunks whose `(url, content_hash)` pair is not already stored are embedded and inserted. |
+| Re-crawl domain | Existing vectors remain untouched. Only chunks whose `(url, content_hash)` pair is not already stored in the collection are embedded and inserted. |
 | Checkpointing | Each unseen chunk is embedded and upserted before the next chunk is processed. A failed run can be retried without losing or repeating successful writes. |
 | URL processing order | One URL is crawled, checked, embedded, and stored before the crawler advances to the next URL. Extracted page bodies are not accumulated for a later bulk write. |
 | Full recrawl domain | Delete the domain first, then crawl it again to rebuild every vector from the current site. |
-| Delete domain   | Vectors are filtered by the `domain` payload field and removed. |
+| Delete domain   | Vectors are filtered by the `domain` payload field and removed from one collection. |
 | Multiple domains | The same collection holds vectors for all domains. Use the `domain` filter to scope queries. |
+| Multiple collections | Each crawl writes to one collection: `QDRANT_COLLECTION` unless it names another. A domain crawled into two collections is stored in each. |
 
 ---
 
